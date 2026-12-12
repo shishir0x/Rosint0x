@@ -108,3 +108,35 @@ test('retries: 0 makes a single attempt', async () => {
     assert.equal(calls.length, 1);
     assert.deepEqual(waits, []);
 });
+
+
+test('fetchWithBackoff stops immediately when aborted before or during backoff', async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    let retries = 0;
+    const res = await fetchWithBackoff(url, {
+        init: { signal: controller.signal },
+        fetcher: async () => {
+            calls++;
+            return { ok: false, status: 429, headers: new Headers() };
+        },
+        wait: () => new Promise((resolve) => {
+            controller.abort();
+            setTimeout(resolve, 50);
+        }),
+        onRetry: () => { retries++; },
+    });
+    assert.equal(res, null);
+    assert.equal(calls, 1);
+    assert.equal(retries, 0);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let preCalls = 0;
+    const preRes = await fetchWithBackoff(url, {
+        init: { signal: preAborted.signal },
+        fetcher: async () => { preCalls++; return { ok: true }; },
+    });
+    assert.equal(preRes, null);
+    assert.equal(preCalls, 0);
+});

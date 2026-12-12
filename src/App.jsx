@@ -3,6 +3,8 @@ import { normalizeUsername } from "./normalizeUsername.js";
 import { dynamicallyBlocked } from "./blocklist.js";
 import { createPostLookup, fetchWithBackoff } from "./postLookup.js";
 import { arcticFirst } from "./arcticFirst.js";
+import { readSearchParams, buildSearchUrl } from "./searchParams.js";
+import { formatExportItems, toCsv, toJson, downloadTextFile } from "./exportResults.js";
 
 // ─── API Config ───────────────────────────────────────────────────────────────
 
@@ -380,9 +382,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Arctic's 422 "Timeout" under load, and network errors. Other 4xx (404s,
 // Arctic's 422 keyword rejection for very active users) fail fast so
 // fetchBoth can degrade to PullPush instead of stalling behind doomed retries.
-async function safeFetch(url, { retry = true, onRetry, retryArcticTimeout } = {}) {
+async function safeFetch(url, { retry = true, onRetry, retryArcticTimeout, signal } = {}) {
     const res = await fetchWithBackoff(url, {
-        init: { headers: { Accept: "application/json" } },
+        init: { headers: { Accept: "application/json" }, signal },
         retries: retry ? undefined : 0,
         retryArcticTimeout,
         onRetry,
@@ -483,41 +485,49 @@ function ratioSeries(numeratorSeries, denominatorSeries) {
 
 // Resolves with the page as soon as Arctic answers. `rest`, when set, resolves
 // with PullPush merged in; see arcticFirst.
-async function fetchBoth(username, type, pagination = {}, dateFilters = {}, { onRetry } = {}) {
+async function fetchBoth(username, type, pagination = {}, dateFilters = {}, { onRetry, onSourceDone, signal } = {}) {
     // Recheck on pagination too; a removal may have been approved since search.
-    if (await isBlockedUser(username)) return { items: [], sources: [], arcticDown: false, rest: null };
+    if (await isBlockedUser(username)) return { items: [], sources: [], arcticDown: false, pullpushDown: false, rest: null };
     const { arctic, pullpush } = buildUrls(username, type, pagination, dateFilters);
     // A keyword search Arctic refuses for a very active user is not retried;
     // it degrades to PullPush.
     const arcticRequest = safeFetch(arctic, {
+        signal,
         onRetry: onRetry ? (attempt) => onRetry("Arctic Shift", attempt) : undefined,
         retryArcticTimeout: !dateFilters.keywords,
-    });
+    }).finally(() => onSourceDone?.("Arctic Shift"));
     const pullpushRequest = safeFetch(pullpush, {
+        signal,
         onRetry: onRetry ? (attempt) => onRetry("PullPush", attempt) : undefined,
-    });
+    }).finally(() => onSourceDone?.("PullPush"));
     return arcticFirst(arcticRequest, pullpushRequest, (arcticRes, pullpushRes) =>
         mergeArchives(type, dateFilters, arcticRes, pullpushRes));
 }
 
 function mergeArchives(type, dateFilters, arcticRes, pullpushRes) {
-    const seen = new Set();
-    const merged = [];
+    const byId = new Map();
     const sources = [];
 
     if (arcticRes.ok && arcticRes.data.length > 0) sources.push("Arctic Shift");
     if (pullpushRes.ok && pullpushRes.data.length > 0) sources.push("PullPush");
 
-    [...arcticRes.data, ...pullpushRes.data].forEach((item) => {
-        if (item.id && !seen.has(item.id)) {
-            seen.add(item.id);
-            merged.push(item);
+    const addItems = (list, sourceName) => {
+        for (const item of list) {
+            if (!item?.id) continue;
+            const existing = byId.get(item.id);
+            if (!existing) {
+                byId.set(item.id, { ...item, _sources: [sourceName] });
+            } else if (!existing._sources.includes(sourceName)) {
+                existing._sources = [...existing._sources, sourceName];
+            }
         }
-    });
+    };
+    addItems(arcticRes.data, "Arctic Shift");
+    addItems(pullpushRes.data, "PullPush");
 
     // PullPush ignores the over_18 param, so filter NSFW client-side (posts only;
     // comments have no over_18 field). Arctic results already match — harmless here.
-    let result = merged;
+    let result = [...byId.values()];
     if (type === "posts" && dateFilters.over18 != null) {
         result = result.filter((p) => p.over_18 === dateFilters.over18);
     }
@@ -534,7 +544,12 @@ function mergeArchives(type, dateFilters, arcticRes, pullpushRes) {
     result.sort((a, b) => b.created_utc - a.created_utc);
     // A failed keyword search on Arctic (rejected for very active users) is
     // not an outage — degrade to PullPush-only instead of the maintenance screen.
-    return { items: result, sources, arcticDown: !arcticRes.ok && !dateFilters.keywords };
+    return {
+        items: result,
+        sources,
+        arcticDown: !arcticRes.ok && !dateFilters.keywords,
+        pullpushDown: !pullpushRes.ok,
+    };
 }
 
 // ─── Icons ────────────────────────────────────────────────────────────────────
@@ -1720,6 +1735,7 @@ function usePaginatedFetch(type) {
     const [pageStack, setPageStack] = useState([]);
     const [storedFilters, setStoredFilters] = useState({});
     const [arcticDown, setArcticDown] = useState(false);
+    const [pullpushDown, setPullpushDown] = useState(false);
     // Source names ("Arctic Shift", "PullPush") currently retrying the request.
     const [retryingSources, setRetryingSources] = useState([]);
     const retrying = retryingSources.length > 0;
@@ -1732,17 +1748,24 @@ function usePaginatedFetch(type) {
     // Arctic's results, which is plenty of time for the user to have started a
     // different search.
     const seqRef = useRef(0);
+    const abortRef = useRef(null);
+
+    useEffect(() => () => abortRef.current?.abort(), []);
 
     // onItems receives the page's items each time they render: once with
     // Arctic's results and again when PullPush merges in. Resolves false when
     // a newer request superseded this one before anything rendered.
     const _fetch = useCallback(async (username, pagination, filters, onItems) => {
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
         const seq = ++seqRef.current;
         const isLatest = () => seq === seqRef.current;
-        const show = ({ items: data, sources: srcs, arcticDown: down }) => {
+        const show = ({ items: data, sources: srcs, arcticDown: down, pullpushDown: ppDown }) => {
             setItems(data);
             setSources(srcs);
             setArcticDown(down);
+            setPullpushDown(!!ppDown);
             onItems(data);
         };
         const settle = () => {
@@ -1753,21 +1776,30 @@ function usePaginatedFetch(type) {
         setLoading(true);
         setRetryingSources([]);
         setPullpushPending(false);
+        setPullpushDown(false);
         setError(null);
         const onRetry = (source) => {
             if (!isLatest() || !source) return;
             setRetryingSources((prev) => (prev.includes(source) ? prev : [...prev, source]));
         };
+        const onSourceDone = (source) => {
+            if (!isLatest() || !source) return;
+            setRetryingSources((prev) => (prev.includes(source) ? prev.filter((s) => s !== source) : prev));
+        };
         let rest = null;
         try {
-            const result = await fetchBoth(username, type, pagination, filters, { onRetry });
+            const result = await fetchBoth(username, type, pagination, filters, {
+                onRetry,
+                onSourceDone,
+                signal: controller.signal,
+            });
             if (!isLatest()) return false;
             show(result);
             if (result.rest) {
                 rest = result.rest;
                 setPullpushPending(true);
                 rest.then((merged) => { if (isLatest()) show(merged); })
-                    .catch(() => { /* keep Arctic's results */ })
+                    .catch(() => { if (isLatest()) setPullpushDown(true); })
                     .finally(settle);
             }
             return true;
@@ -1830,6 +1862,7 @@ function usePaginatedFetch(type) {
     const clear = useCallback(() => {
         // Drop requests still in flight, so an earlier search's PullPush merge
         // cannot land under a blocked name.
+        abortRef.current?.abort();
         seqRef.current++;
         setItems([]);
         setSources([]);
@@ -1841,9 +1874,10 @@ function usePaginatedFetch(type) {
         setPageStack([]);
         setStoredFilters({});
         setArcticDown(false);
+        setPullpushDown(false);
     }, []);
 
-    return { items, sources, loading, retrying, retryingSources, pullpushPending, error, page, arcticDown, reset, clear, goNext, goPrev };
+    return { items, sources, loading, retrying, retryingSources, pullpushPending, error, page, arcticDown, pullpushDown, reset, clear, goNext, goPrev };
 }
 
 // ─── Dino Game (shown during maintenance) ──────────────────────────────────────
@@ -2115,25 +2149,26 @@ function DateRangeControl({ dateFrom, dateTo, setDateFrom, setDateTo }) {
 }
 
 export default function App() {
-    const initialUser = useMemo(() => normalizeUsername(new URLSearchParams(window.location.search).get("u")), []);
+    const initialParams = useMemo(() => readSearchParams(window.location.search), []);
+    const initialUser = initialParams.user;
     const initialSearchStarted = useRef(false);
     const [username, setUsername] = useState(initialUser);
     const [query, setQuery] = useState(initialUser);
-    const [activeTab, setActiveTab] = useState("posts");
-    const [searched, setSearched] = useState(
-        () => !!initialUser || new URLSearchParams(window.location.search).has("dino")
-    );
+    const [activeTab, setActiveTab] = useState(initialParams.tab);
+    const [searched, setSearched] = useState(() => !!initialUser || initialParams.dino);
     const [initialLoading, setInitialLoading] = useState(!!initialUser);
-    const [dateFrom, setDateFrom] = useState("");
-    const [dateTo, setDateTo] = useState("");
-    const [subreddit, setSubreddit] = useState("");
-    const [nsfwOnly, setNsfwOnly] = useState(false); // checked = only NSFW posts
-    const [deletedOnly, setDeletedOnly] = useState(false); // checked = only removed/deleted items
-    const [keywords, setKeywords] = useState(""); // full-text search within the user's history
-    const [appliedSubreddit, setAppliedSubreddit] = useState("");
-    const [sortOrder, setSortOrder] = useState("desc");
+    const [dateFrom, setDateFrom] = useState(initialParams.dateFrom);
+    const [dateTo, setDateTo] = useState(initialParams.dateTo);
+    const [subreddit, setSubreddit] = useState(initialParams.subreddit);
+    const [nsfwOnly, setNsfwOnly] = useState(initialParams.nsfwOnly); // checked = only NSFW posts
+    const [deletedOnly, setDeletedOnly] = useState(initialParams.deletedOnly); // checked = only removed/deleted items
+    const [keywords, setKeywords] = useState(initialParams.keywords); // full-text search within the user's history
+    const [appliedSubreddit, setAppliedSubreddit] = useState(initialParams.subreddit.trim());
+    const [sortOrder, setSortOrder] = useState(initialParams.sortOrder);
     const [showGraphs, setShowGraphs] = useState(false);
-    const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+    const [showAdvancedFilters, setShowAdvancedFilters] = useState(
+        () => Boolean(initialParams.dateFrom || initialParams.dateTo || initialParams.subreddit || initialParams.nsfwOnly || initialParams.deletedOnly || initialParams.keywords)
+    );
     const [showResultsFilters, setShowResultsFilters] = useState(false);
     const [suggestionIdx, setSuggestionIdx] = useState(0);
     const EXAMPLE_USERS = ["spez", "GallowBoob", "Unidan", "kn0thing"];
@@ -2142,9 +2177,7 @@ export default function App() {
     // so it can be tested without waiting for a real Arctic Shift outage. It
     // keeps forcing it no matter what searches or retries do — it's a test
     // hook, so it must not be clearable from the UI.
-    const dinoForced = useMemo(
-        () => new URLSearchParams(window.location.search).has("dino"), []
-    );
+    const dinoForced = initialParams.dino;
     const [searchBlocked, setSearchBlocked] = useState(false);
 
     const posts = usePaginatedFetch("posts");
@@ -2209,19 +2242,29 @@ export default function App() {
             if (blocked) { runDecoySearch(); return; }
             setSearchBlocked(false);
             setInitialLoading(true);
-            Promise.all([posts.reset(initialUser, {}), comments.reset(initialUser, {})]).then(() => {
+            const filters = buildFilters();
+            Promise.all([posts.reset(initialUser, filters), comments.reset(initialUser, filters)]).then(() => {
                 setInitialLoading(false);
             });
         });
-    }, [initialUser, posts, comments, runDecoySearch]);
+    }, [initialUser, posts, comments, runDecoySearch, buildFilters]);
 
-    const searchUser = useCallback(async (rawUser, { push = true } = {}) => {
+    const searchUser = useCallback(async (rawUser, { push = true, filtersOverride } = {}) => {
         const user = normalizeUsername(rawUser);
         if (!user) return;
         if (push) {
-            const url = new URL(window.location.href);
-            url.searchParams.set("u", user);
-            window.history.pushState({}, "", url);
+            const nextUrl = buildSearchUrl(window.location.href, {
+                user,
+                tab: activeTab,
+                dateFrom,
+                dateTo,
+                subreddit,
+                nsfwOnly,
+                deletedOnly,
+                keywords,
+                sortOrder,
+            });
+            window.history.pushState({}, "", nextUrl);
         }
         setUsername(user);
         setQuery(user);
@@ -2232,18 +2275,34 @@ export default function App() {
         if (await isBlockedUser(user)) { await runDecoySearch(); return; }
         setSearchBlocked(false);
         setInitialLoading(true);
-        const filters = buildFilters();
+        const filters = filtersOverride ?? buildFilters();
         await Promise.all([posts.reset(user, filters), comments.reset(user, filters)]);
-        setAppliedSubreddit(subreddit.trim());
+        setAppliedSubreddit((filters.subreddit || "").trim());
         setInitialLoading(false);
-    }, [buildFilters, posts, comments, subreddit, runDecoySearch]);
+    }, [buildFilters, posts, comments, subreddit, runDecoySearch, activeTab, dateFrom, dateTo, nsfwOnly, deletedOnly, keywords, sortOrder]);
 
     // Browser back/forward: re-run the search in the URL, or return to the landing page
     useEffect(() => {
         const onPop = () => {
-            const u = normalizeUsername(new URLSearchParams(window.location.search).get("u"));
-            if (u) {
-                searchUser(u, { push: false });
+            const next = readSearchParams(window.location.search);
+            setActiveTab(next.tab);
+            setDateFrom(next.dateFrom);
+            setDateTo(next.dateTo);
+            setSubreddit(next.subreddit);
+            setNsfwOnly(next.nsfwOnly);
+            setDeletedOnly(next.deletedOnly);
+            setKeywords(next.keywords);
+            setSortOrder(next.sortOrder);
+            setAppliedSubreddit(next.subreddit.trim());
+            if (next.user) {
+                const f = {};
+                if (next.dateFrom) f.dateFrom = Math.floor(new Date(next.dateFrom).getTime() / 1000);
+                if (next.dateTo) f.dateTo = Math.floor(new Date(next.dateTo).getTime() / 1000);
+                if (next.subreddit.trim()) f.subreddit = next.subreddit.trim();
+                if (next.nsfwOnly) f.over18 = true;
+                if (next.deletedOnly) f.deletedOnly = true;
+                if (next.keywords.trim()) f.keywords = next.keywords.trim();
+                searchUser(next.user, { push: false, filtersOverride: f });
             } else {
                 setSearched(false);
                 setUsername("");
@@ -2290,18 +2349,52 @@ export default function App() {
         setKeywords("");
         setAppliedSubreddit("");
         if (!query) return;
+        window.history.replaceState({}, "", buildSearchUrl(window.location.href, {
+            user: query,
+            tab: activeTab,
+            sortOrder,
+        }));
         await fetchOrDecoy(query, {});
-    }, [query, fetchOrDecoy]);
+    }, [query, fetchOrDecoy, activeTab, sortOrder]);
 
     const applyFilters = useCallback(async () => {
         if (!query) return;
         setAppliedSubreddit(subreddit.trim());
+        window.history.replaceState({}, "", buildSearchUrl(window.location.href, {
+            user: query,
+            tab: activeTab,
+            dateFrom,
+            dateTo,
+            subreddit,
+            nsfwOnly,
+            deletedOnly,
+            keywords,
+            sortOrder,
+        }));
         await fetchOrDecoy(query, buildFilters());
-    }, [query, subreddit, buildFilters, fetchOrDecoy]);
+    }, [query, subreddit, buildFilters, fetchOrDecoy, activeTab, dateFrom, dateTo, nsfwOnly, deletedOnly, keywords, sortOrder]);
 
     const active = activeTab === "posts" ? posts : comments;
     const allSources = [...new Set([...posts.sources, ...comments.sources])];
     const pullpushPending = posts.pullpushPending || comments.pullpushPending;
+    const sortedItems = useMemo(() => {
+        return [...active.items].sort((a, b) =>
+            sortOrder === "desc" ? b.created_utc - a.created_utc :
+                sortOrder === "asc" ? a.created_utc - b.created_utc :
+                    (b.score ?? 0) - (a.score ?? 0)
+        );
+    }, [active.items, sortOrder]);
+
+    const handleExport = useCallback((format) => {
+        if (searchBlocked || sortedItems.length === 0) return;
+        const rows = formatExportItems(sortedItems, activeTab);
+        const baseName = `rosint0x-${query}-${activeTab}-p${active.page}`;
+        if (format === "csv") {
+            downloadTextFile(`${baseName}.csv`, toCsv(rows), "text/csv;charset=utf-8");
+        } else {
+            downloadTextFile(`${baseName}.json`, toJson(rows, { username: query, tab: activeTab, page: active.page }), "application/json;charset=utf-8");
+        }
+    }, [searchBlocked, sortedItems, activeTab, query, active.page]);
 
     return (
         <div className="min-h-screen min-h-svh flex flex-col bg-[#0d0d0d] text-[#d7dadc]" style={{ fontFamily: "'Sora', sans-serif" }}>
@@ -2601,24 +2694,48 @@ export default function App() {
                                         <p className="text-[#818384] mt-0.5">in <span className="text-[#ff4500] font-medium">r/{appliedSubreddit}</span></p>
                                     )}
                                     {/* Kept mounted (empty) so screen readers announce the note. */}
-                                    <p role="status" className={`text-[11px] text-[#818384] ${pullpushPending ? "mt-0.5" : ""}`}>
-                                        {pullpushPending && (
+                                    <p role="status" className={`text-[11px] text-[#818384] ${(pullpushPending || (!searchBlocked && active.pullpushDown)) ? "mt-0.5" : ""}`}>
+                                        {pullpushPending ? (
                                             posts.retryingSources.includes("PullPush") || comments.retryingSources.includes("PullPush")
                                                 ? "Still checking PullPush (server busy, retrying)…"
                                                 : "Still checking PullPush…"
-                                        )}
+                                        ) : (!searchBlocked && active.pullpushDown) ? (
+                                            "PullPush unavailable — showing Arctic Shift results only."
+                                        ) : null}
                                     </p>
                                 </div>
-                                <button
-                                    type="button"
-                                    onClick={() => setShowResultsFilters(f => !f)}
-                                    className="flex items-center gap-1.5 ml-auto text-[12px] text-[#818384] hover:text-[#d7dadc] transition-colors"
-                                >
-                                    Filters
-                                    <svg aria-hidden="true" className={`w-3 h-3 transition-transform duration-200 ${showResultsFilters ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                                    </svg>
-                                </button>
+                                <div className="flex items-center gap-3 ml-auto">
+                                    {!searchBlocked && sortedItems.length > 0 && (
+                                        <div className="flex items-center gap-1.5">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleExport("json")}
+                                                title="Export loaded results as JSON"
+                                                className="text-[11px] text-[#818384] hover:text-[#d7dadc] border border-[#343536] hover:border-[#818384] rounded px-2 py-0.5 transition-colors"
+                                            >
+                                                JSON
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleExport("csv")}
+                                                title="Export loaded results as CSV"
+                                                className="text-[11px] text-[#818384] hover:text-[#d7dadc] border border-[#343536] hover:border-[#818384] rounded px-2 py-0.5 transition-colors"
+                                            >
+                                                CSV
+                                            </button>
+                                        </div>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowResultsFilters(f => !f)}
+                                        className="flex items-center gap-1.5 text-[12px] text-[#818384] hover:text-[#d7dadc] transition-colors"
+                                    >
+                                        Filters
+                                        <svg aria-hidden="true" className={`w-3 h-3 transition-transform duration-200 ${showResultsFilters ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </button>
+                                </div>
                             </div>
                         )}
                         {!initialLoading && showResultsFilters && (
@@ -2764,19 +2881,13 @@ export default function App() {
                         ) : (
                             <>
                                 <div className="flex flex-col gap-2">
-                                    {[...active.items]
-                                        .sort((a, b) =>
-                                            sortOrder === "desc" ? b.created_utc - a.created_utc :
-                                                sortOrder === "asc" ? a.created_utc - b.created_utc :
-                                                    (b.score ?? 0) - (a.score ?? 0)
-                                        )
-                                        .map((item) => (
+                                    {sortedItems.map((item) => (
                                             <CardBoundary key={item.id}>
                                                 {activeTab === "posts"
                                                     ? <PostCard post={item} />
                                                     : <CommentCard comment={item} />}
                                             </CardBoundary>
-                                        ))}
+                                    ))}
                                 </div>
                                 <Pagination
                                     page={active.page}

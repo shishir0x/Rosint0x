@@ -40,6 +40,19 @@ export async function isArcticTimeout(response) {
 // timeouts (unless retryArcticTimeout is false) and network errors. Other 4xx
 // responses and Retry-After waits over MAX_RETRY_AFTER_MS fail at once.
 // onRetry(n) fires as the nth retry request goes out.
+function waitWithSignal(wait, ms, signal) {
+    if (!signal) return wait(ms);
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+        const onAbort = () => resolve();
+        signal.addEventListener("abort", onAbort, { once: true });
+        Promise.resolve(wait(ms)).then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+        });
+    });
+}
+
 export async function fetchWithBackoff(url, {
     init,
     retries = MAX_RETRIES,
@@ -50,18 +63,25 @@ export async function fetchWithBackoff(url, {
     random = Math.random,
     onRetry,
 } = {}) {
+    const signal = init?.signal;
     for (let attempt = 0; ; attempt++) {
+        if (signal?.aborted) return null;
         let res = null;
         try {
             res = await fetcher(url, init);
-        } catch { /* network error - retryable */ }
+        } catch {
+            if (signal?.aborted) return null;
+            /* network error - retryable */
+        }
+        if (signal?.aborted) return null;
         if (res?.ok) return res;
         if (res && res.status !== 429 && res.status < 500
             && !(retryArcticTimeout && await isArcticTimeout(res))) return null;
         if (attempt >= retries) return null;
         const delay = retryAfterMs(res, now) ?? backoffDelayMs(attempt, random);
         if (delay > MAX_RETRY_AFTER_MS) return null;
-        await wait(delay);
+        await waitWithSignal(wait, delay, signal);
+        if (signal?.aborted) return null;
         onRetry?.(attempt + 1);
     }
 }
