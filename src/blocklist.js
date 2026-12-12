@@ -37,5 +37,5 @@ export function createBlocklistClient({ origin, fetcher = fetch, reuseMs = BLOCK
 }
 
 export const dynamicallyBlocked = createBlocklistClient({
-    origin: import.meta.env?.VITE_REMOVAL_SERVICE_ORIGIN || (import.meta.env?.DEV ? '' : 'https://removal.rosint.dev')
+    origin: import.meta.env?.VITE_REMOVAL_SERVICE_ORIGIN || ''
 });
