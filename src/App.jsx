@@ -489,8 +489,13 @@ async function fetchBoth(username, type, pagination = {}, dateFilters = {}, { on
     const { arctic, pullpush } = buildUrls(username, type, pagination, dateFilters);
     // A keyword search Arctic refuses for a very active user is not retried;
     // it degrades to PullPush.
-    const arcticRequest = safeFetch(arctic, { onRetry, retryArcticTimeout: !dateFilters.keywords });
-    const pullpushRequest = safeFetch(pullpush, { onRetry });
+    const arcticRequest = safeFetch(arctic, {
+        onRetry: onRetry ? (attempt) => onRetry("Arctic Shift", attempt) : undefined,
+        retryArcticTimeout: !dateFilters.keywords,
+    });
+    const pullpushRequest = safeFetch(pullpush, {
+        onRetry: onRetry ? (attempt) => onRetry("PullPush", attempt) : undefined,
+    });
     return arcticFirst(arcticRequest, pullpushRequest, (arcticRes, pullpushRes) =>
         mergeArchives(type, dateFilters, arcticRes, pullpushRes));
 }
@@ -1715,8 +1720,9 @@ function usePaginatedFetch(type) {
     const [pageStack, setPageStack] = useState([]);
     const [storedFilters, setStoredFilters] = useState({});
     const [arcticDown, setArcticDown] = useState(false);
-    // True once safeFetch has started retrying the current request.
-    const [retrying, setRetrying] = useState(false);
+    // Source names ("Arctic Shift", "PullPush") currently retrying the request.
+    const [retryingSources, setRetryingSources] = useState([]);
+    const retrying = retryingSources.length > 0;
     // Arctic's results are on screen and PullPush's have not merged in yet.
     const [pullpushPending, setPullpushPending] = useState(false);
 
@@ -1742,13 +1748,16 @@ function usePaginatedFetch(type) {
         const settle = () => {
             if (!isLatest()) return;
             setPullpushPending(false);
-            setRetrying(false);
+            setRetryingSources([]);
         };
         setLoading(true);
-        setRetrying(false);
+        setRetryingSources([]);
         setPullpushPending(false);
         setError(null);
-        const onRetry = () => { if (isLatest()) setRetrying(true); };
+        const onRetry = (source) => {
+            if (!isLatest() || !source) return;
+            setRetryingSources((prev) => (prev.includes(source) ? prev : [...prev, source]));
+        };
         let rest = null;
         try {
             const result = await fetchBoth(username, type, pagination, filters, { onRetry });
@@ -1826,7 +1835,7 @@ function usePaginatedFetch(type) {
         setSources([]);
         setError(null);
         setLoading(false);
-        setRetrying(false);
+        setRetryingSources([]);
         setPullpushPending(false);
         setPage(1);
         setPageStack([]);
@@ -1834,7 +1843,7 @@ function usePaginatedFetch(type) {
         setArcticDown(false);
     }, []);
 
-    return { items, sources, loading, retrying, pullpushPending, error, page, arcticDown, reset, clear, goNext, goPrev };
+    return { items, sources, loading, retrying, retryingSources, pullpushPending, error, page, arcticDown, reset, clear, goNext, goPrev };
 }
 
 // ─── Dino Game (shown during maintenance) ──────────────────────────────────────
@@ -2593,7 +2602,11 @@ export default function App() {
                                     )}
                                     {/* Kept mounted (empty) so screen readers announce the note. */}
                                     <p role="status" className={`text-[11px] text-[#818384] ${pullpushPending ? "mt-0.5" : ""}`}>
-                                        {pullpushPending && "Still checking PullPush…"}
+                                        {pullpushPending && (
+                                            posts.retryingSources.includes("PullPush") || comments.retryingSources.includes("PullPush")
+                                                ? "Still checking PullPush (server busy, retrying)…"
+                                                : "Still checking PullPush…"
+                                        )}
                                     </p>
                                 </div>
                                 <button
@@ -2724,9 +2737,18 @@ export default function App() {
                                 <IconSpinner />
                                 <div className="flex flex-col">
                                     <span className="text-sm">Fetching from Arctic Shift + PullPush…</span>
-                                    {(active.retrying || (initialLoading && (posts.retrying || comments.retrying))) && (
-                                        <span className="text-xs">Still trying, the server is busy...</span>
-                                    )}
+                                    {(() => {
+                                        const busySources = [...new Set([
+                                            ...active.retryingSources,
+                                            ...(initialLoading ? [...posts.retryingSources, ...comments.retryingSources] : []),
+                                        ])];
+                                        if (busySources.length === 0) return null;
+                                        return (
+                                            <span className="text-xs">
+                                                Still trying — {busySources.join(" & ")} {busySources.length > 1 ? "are" : "is"} busy...
+                                            </span>
+                                        );
+                                    })()}
                                 </div>
                             </div>
                         ) : active.error ? (

@@ -1,8 +1,6 @@
-# Rosint.dev
+# Rosint0x
 
-Reddit user intelligence tool: search the post and comment history available in independent archives, including deleted content and archived material from private or suspended accounts. Archive coverage varies; Rosint does not bypass Reddit access controls.
-
-[rosint.dev](https://rosint.dev)
+Reddit user intelligence tool (forked from [zuxu4n/Rosint](https://github.com/zuxu4n/Rosint), configured for Vercel deployment at [github.com/shishir0x/Rosint0x](https://github.com/shishir0x/Rosint0x)): search the post and comment history available in independent archives, including deleted content and archived material from private or suspended accounts. Archive coverage varies; Rosint0x does not bypass Reddit access controls.
 
 https://github.com/user-attachments/assets/6967e195-7de8-42cf-8429-34ae6281db51
 
